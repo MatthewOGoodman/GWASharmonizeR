@@ -1,0 +1,315 @@
+---
+title: "Cleaning summary statistics"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Cleaning summary statistics}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
+library(GWASharmonizeR)
+ex      <- function(...) system.file("extdata", ..., package = "GWASharmonizeR", mustWork = TRUE)
+work    <- file.path(tempdir(), "vignette"); dir.create(work, showWarnings = FALSE)
+have_fa <- requireNamespace("Rsamtools", quietly = TRUE)
+```
+
+Cleaning a published GWAS means answering three questions about every variant in it: **where is
+it** on the build you want, **which allele** does its effect refer to, and **can you tell**. This
+package answers them in two R stages with `bcftools` between, and it accounts for every row of the
+file you started with.
+
+The example below runs end to end on data shipped with the package, which carries **one study
+twice**: once as a GRCh38 source, which needs no liftover, and once as a GRCh37 source, which does.
+Both appear throughout, because GRCh37 is the modal published build and the differences between the
+two routes are the interesting part. You do **not** need `bcftools` installed to follow either: the
+package ships what `bcftools` produced, so the second R stage runs regardless.
+
+## 1. Describe the file
+
+One call per file. It says where the file is, which of its columns hold what, and the conventions
+its author followed — nothing about any particular study. The twelve column arguments are identical
+for the two files here because it is the same study, so only the path, the build and the id vary.
+
+```{r describe}
+describe <- function(path, build, id) alignment_qc_item(
+  path     = path,
+  build    = build,
+  col_A    = "A1",   col_B   = "A2",  col_EA   = "A1",
+  col_BETA = "BETA", col_SE  = "SE",  col_PVAL = "P",
+  col_CHR  = "CHR",  col_POS = "POS", col_SNP_ID = "SNP",
+  col_AF   = "FRQ",  col_N   = "N",
+  id       = id
+)
+
+item38 <- describe(ex("example_sumstats.tsv.gz"),        "GRCh38", "example")
+item37 <- describe(ex("example_grch37_sumstats.tsv.gz"), "GRCh37", "example_grch37")
+```
+
+Three of those arguments carry conventions worth being deliberate about.
+
+`col_A` and `col_B` are the file's two allele columns **in file order**, and they assert nothing
+about which is the reference. That is on purpose: for most published files naming one of them REF
+would be wrong, because the pair is (minor, major), or is transposed against the genome, or follows
+a convention the paper states and the file does not. `col_EA` is the effect allele and is required
+— orientation is undefined without it — and it may name either member of the pair or a third
+column.
+
+If the file never says which allele its effect refers to, so your `col_EA` is a *hypothesis*, say
+so with `ea_verified = FALSE`. It does not stop the run; it rides through to the QC report. This is
+the flag whose wrong value is least visible: an assumed effect allele yields a perfectly
+well-formed result whose every effect may point the opposite way, and no count downstream differs.
+
+## 2. Before bcftools
+
+`pre_bcftools()` reads the file in bounded blocks, normalises its columns, measures its build and
+strand against the reference sequence, derives what the file does not publish (the non-effect
+allele, the standard error, the effective sample size), and writes two things: the **interchange**
+`bcftools` reads, and the **spine** — the columns `bcftools` does not carry, keyed on the row
+ordinal it preserves.
+
+Hand it **every** genome you have, not only the one you declared:
+
+```{r prepare, eval = have_fa, message = FALSE}
+fasta <- c(GRCh37 = ex("GRCh37_chr22_example.fa.bgz"),
+           GRCh38 = ex("GRCh38_chr22_example.fa.bgz"))
+
+a38 <- pre_bcftools(item38, work_dir = work, fasta = fasta, item_id = "example")
+a37 <- pre_bcftools(item37, work_dir = work, fasta = fasta, item_id = "example_grch37")
+
+data.frame(declared         = c("GRCh38", "GRCh37"),
+           measured         = c(a38$build_used, a37$build_used),
+           rows             = c(a38$n, a37$n),
+           reference_column = c(a38$colA, a37$colA))
+```
+
+`fasta` is a vector named by build, as `open_reference()` takes it. The build the stage reports is
+**measured**, not the one you declared: it tests sampled alleles against each genome it was given
+and warns loudly when its answer and your declaration disagree.
+
+Supplying both genomes is what makes that a discrimination rather than a confirmation. With one
+genome there is nothing for the answer to be wrong *against* — the margin between the best
+candidate and the next does not exist, and the call rests on its significance test alone. On a
+fixture this small the stage says so too: the call rests on fewer variants than it would like.
+
+`reference_column` is the separate question of which allele column, if either, holds the reference
+base, and it reports `other` here — meaning the stage declined to answer. That is the right answer
+and it is worth knowing why. `A1` matches the genome on 98.6% of testable rows, which lands in a
+deliberate dead band: a column that really is the reference measures 1.0000, so a rate just short
+of it is neither a reference column nor a clean minor/major split, and guessing either would assert
+a coding convention on ambiguous evidence. The 1.4% shortfall is two rows — the two this fixture
+plants on purpose — which in a file of millions would not move the rate at all. Reading a small
+fixture, expect thresholds to behave like this.
+
+```{r prepare-note, echo = FALSE, results = "asis", eval = !have_fa}
+cat("*(Skipped: `Rsamtools` is not installed, and reading reference sequence is what resolves the",
+    "build and the reference allele. The stages below run regardless.)*\n")
+```
+
+## 3. bcftools
+
+These are the commands, in order. The package does not run them: which `bcftools` to use, where
+its plugins are and how work is scheduled are yours, and a driver inside the package would be its
+most prominent and least-exercised function.
+
+```{bash bcftools, eval = FALSE}
+# A1/A2 -> REF/ALT, with the SOURCE's genome read per record: where A1 turns out to BE the
+# reference, +munge swaps the pair and negates the effect itself.
+bcftools +munge -C "$COLMAP" -f "$SRC_FA" -s example --no-version -Ob \
+         -o munged.bcf example.munge_in.tsv
+
+# ---- these three steps are what a GRCh37 source adds, and a GRCh38 source skips ----
+# A row whose alleles its own genome contradicts cannot be lifted, so it is LISTED by
+# source-row ordinal and then removed. The list is what makes it attributable later.
+bcftools query -i 'FILTER=="REF_MISMATCH"' -f '%ID\t%FILTER\n' munged.bcf > gated.txt
+bcftools view  -e 'FILTER=="REF_MISMATCH"' --no-version -Ob -o gated.bcf munged.bcf
+
+bcftools plugin liftover --no-version -Ob -o lifted.bcf -- gated.bcf \
+         -s GRCh37.fa -f GRCh38.fa -c GRCh37_to_GRCh38.chain.gz \
+         --write-src --reject reject.vcf --reject-type v --write-reject
+bcftools query -f '%ID\n' reject.vcf > rejected.txt
+# ------------------------------------------------------------------------------------
+
+bcftools norm -f GRCh38.fa -c w -m -any --no-version -Ob -o norm.bcf munged.bcf 2> norm.log
+bcftools sort -Oz -o out.vcf.gz norm.bcf
+bcftools index -f -t out.vcf.gz
+
+# One flat table per chromosome, which is what the next stage reads.
+bcftools query -u -HH -r 22 \
+  -f '%CHROM\t%POS\t%ID\t%REF\t%ALT\t%FILTER\t%INFO/SWAP\t%INFO/FLIP\t%INFO/SRC_REF_ALT[\t%ES\t%AF]\n' \
+  out.vcf.gz > 22.flat.tsv
+```
+
+Four details in there are not decoration.
+
+`-c w` on `norm` **warns** about a reference mismatch instead of exiting, which is what keeps the
+row rather than losing it. But it warns **on stderr and nowhere else**, so the `2> norm.log` is
+what lets the next stage label that row — without it the row is delivered silently, and
+misclassified as whatever its alleles happen to look like.
+
+`-u` on `query` is likewise load-bearing: `SWAP` and `FLIP` are written only by `+liftover` and
+exist in no header without it, and the default on an undefined tag is to abort.
+
+`gated.txt` and `rejected.txt` carry **source-row ordinals**. Without them a removed row still
+disappears correctly, but it comes back as `removed_unattributed` rather than naming its reason.
+
+And `+liftover` takes **both** genomes, not just the chain, because deciding what a lifted record's
+reference allele is needs the sequence at the destination and not only the coordinate.
+
+The package ships that output for both routes, so everything below runs with no `bcftools` present:
+
+```{r shipped}
+b38 <- list(flat     = c(`22` = ex("bcftools_output", "22.flat.tsv")),
+            spine    = ex("bcftools_output", "example.spine.parquet"),
+            norm_log = ex("bcftools_output", "example.norm.log"))
+
+b37 <- list(flat     = c(`22` = ex("bcftools_output", "22.grch37.flat.tsv")),
+            spine    = ex("bcftools_output", "example_grch37.spine.parquet"),
+            norm_log = ex("bcftools_output", "example_grch37.norm.log"),
+            gated    = ex("bcftools_output", "example_grch37.gated.txt"),
+            rejected = ex("bcftools_output", "example_grch37.rejected.txt"))
+```
+
+## 4. After bcftools
+
+`post_bcftools()` walks `bcftools`' records one chromosome at a time, rejoins each chunk to its
+spine rows, orients the effect from the allele exchange, resolves palindromes by the file's
+measured strand and ambiguous indels against the reference, and labels every row.
+
+```{r post, message = FALSE}
+clean <- function(x, tag, ...) post_bcftools(
+  flat_paths  = x$flat,     sample        = "example",  spine_path    = x$spine,
+  norm_log    = x$norm_log, gated_path    = x$gated,    rejected_path = x$rejected,
+  out_tsv     = file.path(work, paste0(tag, ".tsv.gz")),
+  out_parquet = file.path(work, paste0(tag, ".parquet")),
+  out_dropped = file.path(work, paste0(tag, ".dropped.tsv.gz")),
+  ...
+)
+
+r38 <- clean(b38, "r38")
+r37 <- clean(b37, "r37")
+data.frame(arm       = c("GRCh38 source", "GRCh37 source"),
+           read      = c(r38$drop_report$n_in, r37$drop_report$n_in),
+           delivered = c(r38$n_tsv, r37$n_tsv))
+```
+
+Which rows the table holds is a **stated rule**, not an order of operations.
+
+> Each QC step keeps a **verdict column** — one value per row, `NA` where the row passes. The
+> caller declares which of those columns **bind**. The delivered table is exactly the rows where
+> every binding verdict is `NA`.
+
+With no gate supplied, only `placement_drop` binds — `bcftools`' own reason for removing a row,
+which always binds because such a row has no GRCh38 position and no table could hold it:
+
+```{r placement}
+placement <- function(tag, arm) {
+  p <- as.data.frame(arrow::read_parquet(file.path(work, paste0(tag, ".parquet"))))
+  v <- table(p$placement_drop[!is.na(p$placement_drop)])
+  if (!length(v)) data.frame(arm = arm, placement_drop = "(none)",  n = 0L)
+  else            data.frame(arm = arm, placement_drop = names(v), n = as.integer(v))
+}
+rbind(placement("r38", "GRCh38 source"), placement("r37", "GRCh37 source"))
+```
+
+That is the clearest reason to read the second arm. On a GRCh38 source `placement_drop` is
+**structurally** empty rather than accidentally so: `norm -c w` warns and keeps, so `bcftools`
+removes nothing at all, and two of the column's three labels come from steps that only a lift
+performs. The GRCh37 arm has one of each — a row whose alleles its own genome contradicts, removed
+before the lift, and a row called in a segment GRCh38 does not carry, which `+liftover` could not
+place.
+
+## 5. Removing what you cannot use
+
+A gate is a function of one chunk returning one logical column per check. It is yours, because
+what is unusable depends on what you are going to do next.
+
+```{r gate, message = FALSE}
+my_gate <- function(d) {
+  pass <- data.frame(
+    finite_BETA   = is.finite(d$BETA),
+    positive_SE   = !is.na(d$SE) & d$SE > 0,
+    genome_agrees = !(d$genome_allele_mismatch %in% TRUE),
+    common        = !is.na(d$FRQ) & d$FRQ >= 0.05 & d$FRQ <= 0.95,
+    unique_key    = !duplicated(d$SNP)
+  )
+  list(
+    pass   = pass,
+    labels = c(finite_BETA   = "BETA_not_finite", positive_SE = "SE_not_positive",
+               genome_agrees = "genome_allele_mismatch",
+               common        = "rare_variant",    unique_key  = "duplicate_key"),
+    tally  = list(rows = lapply(names(pass), function(k)
+      list(parameter = k, n_fail = sum(!pass[[k]]))))
+  )
+}
+
+g38 <- clean(b38, "g38", gate = my_gate)
+g37 <- clean(b37, "g37", gate = my_gate)
+```
+
+The tally is one row per step, carrying its rule, what it labelled and what it removed. It must
+close on the delivered row count or the run stops. Both arms, side by side:
+
+```{r tally}
+tally <- function(g, arm) {
+  t <- g$drop_tally
+  t <- cbind(arm = arm, t[t$n_removed > 0, c("stage", "step", "n_removed")])
+  `rownames<-`(t, NULL)
+}
+rbind(tally(g38, "GRCh38"), tally(g37, "GRCh37"))
+```
+
+`stage` is the verdict column, so a step you add appears here with nothing in the package changing.
+
+**The row worth following is the one both arms carry whose alleles neither genome agrees with.** On
+the GRCh38 arm it reaches `norm`, which keeps it under `-c w` and reports the mismatch on stderr,
+so it arrives labelled and the gate above removes it as `gate_drop`. On the GRCh37 arm the same row
+never reaches the lift, so it has no GRCh38 position at all and comes back as
+`placement_drop = input_genome_mismatch`. One defect, two routes, two different verdict columns —
+decided by where each route's gate sits, and not by anything about the row.
+
+Note also that a row can carry **two** verdicts — a gate labels every row it judges, including rows
+`bcftools` had already removed — and the tally counts each removed row **once**, under the leftmost
+binding column that labels it. That is what makes it close.
+
+## 6. The table is derived, so you can check it
+
+Because the table is a conjunction over the verdict columns rather than a narrowing, you can
+reproduce it from the parquet. This is an assertion, not an illustration — if it failed, this
+vignette would not build. The GRCh37 arm is the one worth checking, since there both binding
+columns carry values:
+
+```{r derived}
+pq   <- arrow::read_parquet(file.path(work, "g37.parquet"))
+tsv  <- readr::read_tsv(file.path(work, "g37.tsv.gz"), show_col_types = FALSE,
+                        col_types = readr::cols(.default = readr::col_character()))
+kept <- sum(is.na(pq$placement_drop) & is.na(pq$gate_drop))
+stopifnot(kept == nrow(tsv))
+cat("of the parquet's", nrow(pq), "rows,", kept, "have every binding verdict NA",
+    "== the delivered table's", nrow(tsv), "rows\n")
+```
+
+The verdict columns ship in the table as well as the parquet. Where a step binds they are constant
+`NA` there, which costs nothing — measured at 0.086% *smaller* compressed over 290,000 rows,
+because an identical suffix lengthens gzip's matches by more than it costs — and where a step does
+**not** bind they are the only way to read from the table which rows it would have removed.
+
+## 7. What the columns are
+
+```{r contract}
+head(alignment_qc_contract(), 12)
+```
+
+`alignment_qc_contract()` is the delivered column contract, and `alignment_qc_schema()` turns a
+column set into the arrow schema to parse it under — which is how a genomic position arrives as a
+number rather than as whatever its first few thousand rows happened to look like.
+
+`qc_category` is the outcome for every placed row; the removed rows are in `out_dropped`, each
+carrying every step's verdict, so no source row goes unaccounted for.
+
+## Your own QC step
+
+`post_bcftools()` takes `hooks`: your own step, run after the gate, adding its own columns. It
+decides nothing about the delivered table until you name its verdict column in `filter_cols`. See
+`?post_bcftools`.

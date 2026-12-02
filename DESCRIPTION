@@ -1,0 +1,51 @@
+Package: GWASharmonizeR
+Title: QC and Alignment of GWAS Summary Statistics to GRCh38 with bcftools
+Version: 0.0.0.9000
+Authors@R:
+    person("Matthew O.", "Goodman",
+           email = "matthewogoodman.dev@gmail.com",
+           role = c("aut", "cre"),
+           comment = c(ORCID = "0000-0002-3982-7940"))
+Description: Prepares heterogeneous GWAS summary statistics for bcftools and
+    turns bcftools' output back into one table per source in a fixed column
+    contract, every source row accounted for. Build, strand and
+    effect-allele-convention detection by testing sampled alleles against a
+    reference sequence; derived non-effect allele, p-value, standard error,
+    BETA and effective sample size; orientation from bcftools' allele exchange;
+    palindromes resolved by the file's measured strand; ambiguous indels by a
+    reference ladder. Reads the source in bounded blocks and bcftools' records
+    one chromosome at a time.
+License: MIT + file LICENSE
+URL: https://github.com/MatthewOGoodman/GWASharmonizeR
+BugReports: https://github.com/MatthewOGoodman/GWASharmonizeR/issues
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+Depends:
+    R (>= 4.3.0)
+Imports:
+    arrow,
+    checkmate,
+    data.table,
+    dplyr,
+    fs,
+    jsonlite,
+    methods,
+    optparse,
+    purrr,
+    readr,
+    rlang,
+    stats,
+    tibble
+Suggests:
+    GenomicRanges,
+    IRanges,
+    Rsamtools,
+    knitr,
+    pkgdown,
+    rmarkdown,
+    testthat (>= 3.0.0),
+    withr
+Config/testthat/edition: 3
+VignetteBuilder: knitr
+LazyData: false
+Config/roxygen2/version: 8.1.0
